@@ -100,6 +100,38 @@ func TestDeviceOAuthFlowAndCredentialParse(t *testing.T) {
 	if pollEnv.Result.Auth.Attributes["org_id"] != "org_123" {
 		t.Fatalf("expected org_id=org_123, got %#v", pollEnv.Result.Auth.Attributes)
 	}
+	if kind := pollEnv.Result.Auth.Attributes["auth_kind"]; kind != "oauth" {
+		t.Errorf("device login auth_kind = %q, want oauth", kind)
+	}
+}
+
+func TestStoredCredentialAuthKind(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		input string
+		kind  string
+		token string
+	}{
+		{"legacy OAuth", `{"type":"opencode-go","access_token":"oauth-token"}`, "oauth", "oauth-token"},
+		{"static API key", `{"type":"opencode-go","api_key":"static-key"}`, "", "static-key"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cred, ok := parseStoredCredential([]byte(tt.input))
+			if !ok {
+				t.Fatal("expected the stored credential to parse")
+			}
+			auth := buildAuthDataFromCredential(cred, "", "")
+			if kind := auth.Attributes["auth_kind"]; kind != tt.kind {
+				t.Errorf("auth_kind = %q, want %q", kind, tt.kind)
+			}
+			if kind := gjson.GetBytes(auth.StorageJSON, "auth_kind").String(); kind != tt.kind {
+				t.Errorf("stored auth_kind = %q, want %q", kind, tt.kind)
+			}
+			if auth.Attributes["api_key"] != tt.token {
+				t.Error("executor token was not preserved")
+			}
+		})
+	}
 }
 
 func TestUserAgentEnforcedAgainstClientOverride(t *testing.T) {
