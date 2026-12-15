@@ -342,6 +342,58 @@ func handleQuotaDescribe(_ []byte) ([]byte, error) {
 	})
 }
 
+type accountUsageMeter struct {
+	Percent  *float64 `json:"percent"`
+	ResetsAt string   `json:"resetsAt"`
+}
+
+func fetchAccountUsage(req rpcQuotaFetchRequest) (pluginapi.QuotaGroup, error) {
+	token, orgID := extractAuthCredentials(req.StorageJSON, req.Attributes)
+	if token == "" {
+		return pluginapi.QuotaGroup{}, fmt.Errorf("OpenCode Go usage requires a credential")
+	}
+	cfg := currentConfig()
+	headers := http.Header{
+		"Authorization":      []string{"Bearer " + token},
+		"Accept":             []string{"application/json"},
+		"User-Agent":         []string{cfg.UserAgent},
+		"x-opencode-session": []string{cfg.SessionID},
+	}
+	if orgID != "" {
+		headers.Set("x-opencode-org-id", orgID)
+	}
+	resp, err := doHostHTTP(req.HostCallbackID, http.MethodGet, cfg.InferenceBaseURL+"/v1/usage", headers, nil)
+	if err != nil {
+		return pluginapi.QuotaGroup{}, fmt.Errorf("fetch OpenCode Go usage: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return pluginapi.QuotaGroup{}, fmt.Errorf("OpenCode Go usage HTTP %d", resp.StatusCode)
+	}
+	var result struct {
+		Usage map[string]accountUsageMeter `json:"usage"`
+	}
+	if err := json.Unmarshal(resp.Body, &result); err != nil {
+		return pluginapi.QuotaGroup{}, fmt.Errorf("decode OpenCode Go usage: %w", err)
+	}
+	group := pluginapi.QuotaGroup{DisplayName: "Account usage"}
+	for i, key := range []string{"rolling", "weekly", "monthly"} {
+		meter := result.Usage[key]
+		if meter.Percent == nil || *meter.Percent < 0 || *meter.Percent > 100 {
+			return pluginapi.QuotaGroup{}, fmt.Errorf("invalid OpenCode Go %s usage percentage", key)
+		}
+		if _, err := time.Parse(time.RFC3339, meter.ResetsAt); err != nil {
+			return pluginapi.QuotaGroup{}, fmt.Errorf("invalid OpenCode Go %s usage reset time", key)
+		}
+		group.Buckets = append(group.Buckets, pluginapi.QuotaBucket{
+			Window:            rollingWindows[i].name,
+			RemainingFraction: (100 - *meter.Percent) / 100,
+			ResetTime:         meter.ResetsAt,
+			Description:       fmt.Sprintf("%g%% used", *meter.Percent),
+		})
+	}
+	return group, nil
+}
+
 func handleQuotaFetch(raw []byte) ([]byte, error) {
 	var req rpcQuotaFetchRequest
 	if len(raw) > 0 {
@@ -349,17 +401,17 @@ func handleQuotaFetch(raw []byte) ([]byte, error) {
 			return nil, errUnmarshal
 		}
 	}
+	accountUsage, err := fetchAccountUsage(req)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().UTC()
 	tierID, planLabel := planTierAndLabel(resolvePlanForAuth(req))
 	monthlyCaps := monthlyCapByPlan[tierID]
 
-	enabled, errEnabled := enabledModelsForAuth(req.AuthID)
-	if errEnabled != nil {
-		return nil, errEnabled
-	}
-
+	enabled, _ := enabledModelsForAuth(req.AuthID)
 	perModel := computeModelWindowTotals(req.AuthID, now)
-	groups := make([]pluginapi.QuotaGroup, 0, len(enabled))
+	groups := []pluginapi.QuotaGroup{accountUsage}
 	for _, id := range enabled {
 		buckets := make([]pluginapi.QuotaBucket, 0, len(rollingWindows))
 		if unlimitedModels[id] {
@@ -392,7 +444,7 @@ func handleQuotaFetch(raw []byte) ([]byte, error) {
 			}
 		}
 		groups = append(groups, pluginapi.QuotaGroup{
-			DisplayName: lookupModelSpec(id).DisplayName,
+			DisplayName: lookupModelSpec(id).DisplayName + " (local estimate)",
 			Buckets:     buckets,
 		})
 	}

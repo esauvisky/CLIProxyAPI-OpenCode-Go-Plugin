@@ -175,6 +175,15 @@ func TestExecuteRoutesAcrossAllFourProtocolsAndTracksAllowance(t *testing.T) {
 			seenOrg = gjson.GetBytes(raw, "headers.x-opencode-org-id.0").String()
 		}
 		switch {
+		case strings.HasSuffix(seenURL, "/v1/usage"):
+			if gjson.GetBytes(raw, "method").String() != http.MethodGet ||
+				gjson.GetBytes(raw, "headers.Authorization.0").String() != "Bearer st_tok" || seenOrg != "org_abc" {
+				t.Fatal("usage request did not use the selected credential and organization")
+			}
+			return marshalJSONNoEscape(pluginapi.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Body:       []byte(`{"usage":{"rolling":{"percent":4,"resetsAt":"2026-12-16T02:10:49Z"},"weekly":{"percent":100,"resetsAt":"2026-12-21T00:00:00Z"},"monthly":{"percent":14,"resetsAt":"2027-01-14T23:05:07Z"}}}`),
+			})
 		case strings.Contains(seenURL, "/openai/v1/chat/completions"):
 			return marshalJSONNoEscape(pluginapi.HTTPResponse{
 				StatusCode: http.StatusOK,
@@ -253,7 +262,11 @@ func TestExecuteRoutesAcrossAllFourProtocolsAndTracksAllowance(t *testing.T) {
 	if _, errModels := handleModelForAuth([]byte(`{"AuthID":"opencode-go.json","AuthProvider":"opencode-go","Attributes":{"excluded_models":"gpt-*"}}`)); errModels != nil {
 		t.Fatalf("handleModelForAuth: %v", errModels)
 	}
-	quotaRaw, errQuota := handleQuotaFetch([]byte(`{"auth_id":"opencode-go.json"}`))
+	quotaReq, _ := json.Marshal(rpcQuotaFetchRequest{QuotaFetchRequest: pluginapi.QuotaFetchRequest{
+		AuthID:      "opencode-go.json",
+		StorageJSON: []byte(`{"type":"opencode-go","access_token":"st_tok","org_id":"org_abc"}`),
+	}})
+	quotaRaw, errQuota := handleQuotaFetch(quotaReq)
 	if errQuota != nil {
 		t.Fatalf("handleQuotaFetch: %v", errQuota)
 	}
@@ -261,19 +274,27 @@ func TestExecuteRoutesAcrossAllFourProtocolsAndTracksAllowance(t *testing.T) {
 		t.Fatalf("unexpected quota subscription: %s", string(quotaRaw))
 	}
 	groups := gjson.GetBytes(quotaRaw, "result.groups")
+	account := groups.Get(`0`)
+	if account.Get("displayName").String() != "Account usage" ||
+		account.Get("buckets.0.remainingFraction").Float() != 0.96 ||
+		!account.Get("buckets.1.remainingFraction").Exists() || account.Get("buckets.1.remainingFraction").Float() != 0 ||
+		account.Get("buckets.2.remainingFraction").Float() != 0.86 ||
+		account.Get("buckets.0.resetTime").String() != "2026-12-16T02:10:49Z" {
+		t.Fatalf("unexpected live account usage: %s", account.Raw)
+	}
 	// GLM-5.3 on Go Plus: $120/mo cap, so the 5h window is $24 and the weekly window $60.
-	glm := groups.Get(`#(displayName=="GLM-5.3")`)
+	glm := groups.Get(`#(displayName=="GLM-5.3 (local estimate)")`)
 	if glm.Get("buckets.0.description").String() != "$0.0040 / $24.00 allowance used (100.0% remaining)" ||
 		glm.Get("buckets.1.description").String() != "$0.0040 / $60.00 allowance used (100.0% remaining)" {
 		t.Fatalf("unexpected GLM-5.3 group: %s", glm.Raw)
 	}
-	if groups.Get(`#(displayName=="Beam Free").buckets.0.remainingFraction`).Float() != 1 {
+	if groups.Get(`#(displayName=="Beam Free (local estimate)").buckets.0.remainingFraction`).Float() != 1 {
 		t.Fatalf("Beam Free not reported unlimited: %s", groups.Raw)
 	}
-	if groups.Get(`#(displayName=="GPT-6 Luna")`).Exists() {
+	if groups.Get(`#(displayName=="GPT-6 Luna (local estimate)")`).Exists() {
 		t.Fatalf("excluded model GPT-6 Luna has a quota group: %s", groups.Raw)
 	}
-	if groups.Get(`#(displayName=="GLM-5.1")`).Exists() {
+	if groups.Get(`#(displayName=="GLM-5.1 (local estimate)")`).Exists() {
 		t.Fatalf("model without a published cap has a quota group: %s", groups.Raw)
 	}
 }
