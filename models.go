@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -38,12 +39,27 @@ type rpcAuthModelRequest struct {
 }
 
 var (
-	catalogMu          sync.RWMutex
-	catalogByID        map[string]goModelSpec
-	catalogInitialized bool
-	lastCatalogFetch   time.Time
+	catalogMu              sync.RWMutex
+	catalogByID            map[string]goModelSpec
+	catalogInitialized     bool
+	lastCatalogFetch       time.Time
+	catalogRefreshInFlight bool
 
 	enabledModelsByAuthID = make(map[string][]string)
+)
+
+const (
+	catalogRefreshTTL      = 10 * time.Minute
+	catalogMaxResponseSize = 4 << 20
+)
+
+var (
+	catalogHTTPClient = &http.Client{Timeout: 6 * time.Second}
+	modelsCatalogURL  = "https://models.opencode.ai/api.json"
+
+	// triggerCatalogRefresh is overridden in tests so model registration tests
+	// never reach the network.
+	triggerCatalogRefresh = startCatalogRefreshAsync
 )
 
 var builtinGoCatalog = []goModelSpec{
@@ -169,20 +185,15 @@ func handleModelForAuth(raw []byte) ([]byte, error) {
 	if errUnmarshal := json.Unmarshal(raw, &req); errUnmarshal != nil {
 		return nil, errUnmarshal
 	}
-	refreshCatalogFromUpstream(req.HostCallbackID)
 
-	var authUpdate pluginapi.AuthData
+	// Model registration runs on CPA's startup critical path. Return the
+	// current catalog immediately and refresh the remote catalog in the
+	// background; blocking here leaves early /v1/responses requests with an
+	// "unknown provider for model" error until the network calls finish.
+	triggerCatalogRefresh()
+
 	if cred, okParse := parseStoredCredential(req.StorageJSON); okParse {
-		plan := firstNonEmpty(normalizePlanTier(cred.Note), cred.Plan)
-		if plan == "" {
-			token := firstNonEmpty(cred.AccessToken, cred.APIKey)
-			if probed := probeAccountPlanTier(req.HostCallbackID, token, cred.OrgID); probed != "" {
-				plan = probed
-				cred.Plan = probed
-				authUpdate = buildAuthDataFromCredential(cred, req.AuthID, "")
-				authUpdate.ID = req.AuthID
-			}
-		}
+		plan := firstNonEmpty(normalizePlanTier(cred.Note), normalizePlanTier(cred.Plan))
 		if plan != "" && strings.TrimSpace(req.AuthID) != "" {
 			usageMu.Lock()
 			planByAuthID[strings.TrimSpace(req.AuthID)] = plan
@@ -208,9 +219,8 @@ func handleModelForAuth(raw []byte) ([]byte, error) {
 	catalogMu.Unlock()
 
 	return okEnvelope(pluginapi.ModelResponse{
-		Provider:   providerID,
-		Models:     models,
-		AuthUpdate: authUpdate,
+		Provider: providerID,
+		Models:   models,
 	})
 }
 
@@ -268,32 +278,48 @@ func modelExcluded(modelID string, patterns []string) bool {
 	return false
 }
 
-func refreshCatalogFromUpstream(hostCallbackID string) {
-	if strings.TrimSpace(hostCallbackID) == "" {
+// startCatalogRefreshAsync refreshes the live model catalog without blocking
+// plugin registration. Host HTTP callbacks are scoped to a single plugin RPC,
+// so the detached refresh uses its own bounded HTTP client.
+func startCatalogRefreshAsync() {
+	catalogMu.Lock()
+	if catalogRefreshInFlight || (!lastCatalogFetch.IsZero() && time.Since(lastCatalogFetch) < catalogRefreshTTL) {
+		catalogMu.Unlock()
 		return
 	}
-	catalogMu.RLock()
-	recentlyFetched := !lastCatalogFetch.IsZero() && time.Since(lastCatalogFetch) < 10*time.Minute
-	catalogMu.RUnlock()
-	if recentlyFetched {
-		return
-	}
+	catalogRefreshInFlight = true
+	catalogMu.Unlock()
 
 	cfg := currentConfig()
+	go func() {
+		fetched := refreshCatalogFromUpstream(cfg)
+		catalogMu.Lock()
+		catalogRefreshInFlight = false
+		if fetched {
+			lastCatalogFetch = time.Now()
+		}
+		catalogMu.Unlock()
+	}()
+}
+
+func refreshCatalogFromUpstream(cfg pluginConfig) bool {
 	headers := http.Header{
 		"Accept":     []string{"application/json"},
-		"User-Agent": []string{cfg.UserAgent},
+		"User-Agent": []string{firstNonEmpty(cfg.UserAgent, defaultUserAgent)},
 	}
 
 	// 1. Fetch live OpenCode Go /v1/models list
+	fetched := false
 	var liveIDs []string
-	if resp, errHTTP := doHostHTTP(hostCallbackID, http.MethodGet, cfg.InferenceBaseURL+"/v1/models", headers, nil); errHTTP == nil && resp.StatusCode == http.StatusOK {
+	modelsBaseURL := strings.TrimRight(firstNonEmpty(cfg.InferenceBaseURL, defaultInferenceBaseURL), "/")
+	if body, ok := fetchCatalogURL(modelsBaseURL+"/v1/models", headers); ok {
 		var parsed struct {
 			Data []struct {
 				ID string `json:"id"`
 			} `json:"data"`
 		}
-		if json.Unmarshal(resp.Body, &parsed) == nil {
+		if json.Unmarshal(body, &parsed) == nil {
+			fetched = true
 			for _, item := range parsed.Data {
 				if id := strings.TrimSpace(item.ID); id != "" {
 					liveIDs = append(liveIDs, id)
@@ -323,14 +349,15 @@ func refreshCatalogFromUpstream(hostCallbackID string) {
 	var modelsDevRoot map[string]struct {
 		Models map[string]modelsDevEntry `json:"models"`
 	}
-	if resp, errHTTP := doHostHTTP(hostCallbackID, http.MethodGet, "https://models.opencode.ai/api.json", headers, nil); errHTTP == nil && resp.StatusCode == http.StatusOK {
-		_ = json.Unmarshal(resp.Body, &modelsDevRoot)
+	if body, ok := fetchCatalogURL(modelsCatalogURL, headers); ok {
+		if json.Unmarshal(body, &modelsDevRoot) == nil {
+			fetched = true
+		}
 	}
 
 	catalogMu.Lock()
 	defer catalogMu.Unlock()
 	ensureCatalogInitializedLocked()
-	lastCatalogFetch = time.Now()
 
 	applyDevEntry := func(id string, entry modelsDevEntry) {
 		existing, hasExisting := catalogByID[id]
@@ -399,6 +426,32 @@ func refreshCatalogFromUpstream(hostCallbackID string) {
 			catalogByID[id] = inferModelSpec(id)
 		}
 	}
+	return fetched
+}
+
+func fetchCatalogURL(targetURL string, headers http.Header) ([]byte, bool) {
+	req, errNew := http.NewRequest(http.MethodGet, targetURL, nil)
+	if errNew != nil {
+		return nil, false
+	}
+	for key, values := range headers {
+		for _, value := range values {
+			req.Header.Add(key, value)
+		}
+	}
+	resp, errDo := catalogHTTPClient.Do(req)
+	if errDo != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	body, errRead := io.ReadAll(io.LimitReader(resp.Body, catalogMaxResponseSize+1))
+	if errRead != nil || len(body) == 0 || len(body) > catalogMaxResponseSize {
+		return nil, false
+	}
+	return body, true
 }
 
 func currentCatalogModelInfos() []pluginapi.ModelInfo {
