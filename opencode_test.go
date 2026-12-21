@@ -2,9 +2,15 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -158,6 +164,9 @@ func TestUserAgentEnforcedAgainstClientOverride(t *testing.T) {
 func TestExecuteRoutesAcrossAllFourProtocolsAndTracksAllowance(t *testing.T) {
 	prevHook := hostCallHook
 	t.Cleanup(func() { hostCallHook = prevHook })
+	prevTrigger := triggerCatalogRefresh
+	triggerCatalogRefresh = func() {}
+	t.Cleanup(func() { triggerCatalogRefresh = prevTrigger })
 	_, _ = handleQuotaReset(nil)
 
 	var seenURL string
@@ -275,5 +284,234 @@ func TestExecuteRoutesAcrossAllFourProtocolsAndTracksAllowance(t *testing.T) {
 	}
 	if groups.Get(`#(displayName=="GLM-5.1")`).Exists() {
 		t.Fatalf("model without a published cap has a quota group: %s", groups.Raw)
+	}
+}
+
+func isolateCatalogForTest(t *testing.T) {
+	t.Helper()
+	catalogMu.Lock()
+	prevByID := catalogByID
+	prevInit := catalogInitialized
+	prevLast := lastCatalogFetch
+	prevInFlight := catalogRefreshInFlight
+	catalogByID = nil
+	catalogInitialized = false
+	lastCatalogFetch = time.Time{}
+	catalogRefreshInFlight = false
+	catalogMu.Unlock()
+	prevURL := modelsCatalogURL
+	prevTrigger := triggerCatalogRefresh
+	t.Cleanup(func() {
+		catalogMu.Lock()
+		catalogByID = prevByID
+		catalogInitialized = prevInit
+		lastCatalogFetch = prevLast
+		catalogRefreshInFlight = prevInFlight
+		catalogMu.Unlock()
+		modelsCatalogURL = prevURL
+		triggerCatalogRefresh = prevTrigger
+	})
+}
+
+func TestModelForAuthUsesBuiltinCatalogWithoutBlocking(t *testing.T) {
+	isolateCatalogForTest(t)
+
+	prevHook := hostCallHook
+	t.Cleanup(func() { hostCallHook = prevHook })
+	hostCalls := 0
+	hostCallHook = func(method string, payload any) (json.RawMessage, error) {
+		hostCalls++
+		return nil, fmt.Errorf("unexpected host callback during model.for_auth: %s", method)
+	}
+
+	refreshCalls := 0
+	triggerCatalogRefresh = func() { refreshCalls++ }
+
+	reqRaw, errMarshal := json.Marshal(rpcAuthModelRequest{
+		AuthModelRequest: pluginapi.AuthModelRequest{
+			AuthID:       "opencode-go-test.json",
+			AuthProvider: providerID,
+			StorageJSON:  []byte(`{"type":"opencode-go","access_token":"st_test","note":"go-plus"}`),
+			Attributes:   map[string]string{},
+		},
+	})
+	if errMarshal != nil {
+		t.Fatalf("marshal request: %v", errMarshal)
+	}
+
+	start := time.Now()
+	raw, errModels := handleModelForAuth(reqRaw)
+	if errModels != nil {
+		t.Fatalf("handleModelForAuth: %v", errModels)
+	}
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+		t.Fatalf("handleModelForAuth took %v, want immediate catalog publication", elapsed)
+	}
+	if refreshCalls != 1 {
+		t.Fatalf("background catalog refresh calls = %d, want 1", refreshCalls)
+	}
+	if hostCalls != 0 {
+		t.Fatalf("model.for_auth made %d blocking host callback(s), want 0", hostCalls)
+	}
+
+	var env struct {
+		OK     bool                    `json:"ok"`
+		Result pluginapi.ModelResponse `json:"result"`
+	}
+	if errUnmarshal := json.Unmarshal(raw, &env); errUnmarshal != nil {
+		t.Fatalf("decode model response: %v", errUnmarshal)
+	}
+	if !env.OK || env.Result.Provider != providerID {
+		t.Fatalf("unexpected response envelope: %s", raw)
+	}
+	found := false
+	for _, model := range env.Result.Models {
+		if model.ID == "deepseek-v4.1-flash" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("deepseek-v4.1-flash must be registered from the built-in catalog immediately")
+	}
+	if env.Result.AuthUpdate.Provider != "" || env.Result.AuthUpdate.ID != "" {
+		t.Fatalf("model.for_auth must not return an AuthUpdate: %+v", env.Result.AuthUpdate)
+	}
+
+	usageMu.RLock()
+	plan := planByAuthID["opencode-go-test.json"]
+	usageMu.RUnlock()
+	if plan != "go-plus" {
+		t.Fatalf("stored plan override = %q, want go-plus", plan)
+	}
+}
+
+func TestRefreshCatalogFromUpstreamUsesDetachedHTTP(t *testing.T) {
+	isolateCatalogForTest(t)
+
+	var seenUA, seenAccept string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			seenUA = r.Header.Get("User-Agent")
+			seenAccept = r.Header.Get("Accept")
+			_, _ = io.WriteString(w, `{"data":[{"id":"deepseek-v4.1-flash"},{"id":"fresh-model"}]}`)
+		case "/api.json":
+			_, _ = io.WriteString(w, `{"opencode-go":{"models":{"fresh-model":{"id":"fresh-model","name":"Fresh Model","provider":{"npm":"@ai-sdk/openai","api":""},"limit":{"context":123456,"output":7890}}}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	modelsCatalogURL = srv.URL + "/api.json"
+	cfg := pluginConfig{InferenceBaseURL: srv.URL, UserAgent: "test-agent"}
+	if !refreshCatalogFromUpstream(cfg) {
+		t.Fatal("refreshCatalogFromUpstream() = false on a valid response")
+	}
+	if seenUA != "test-agent" || seenAccept != "application/json" {
+		t.Fatalf("catalog request headers UA=%q Accept=%q", seenUA, seenAccept)
+	}
+
+	var fresh *pluginapi.ModelInfo
+	for _, model := range currentCatalogModelInfos() {
+		if model.ID == "fresh-model" {
+			copyModel := model
+			fresh = &copyModel
+			break
+		}
+	}
+	if fresh == nil {
+		t.Fatal("fresh-model from the live catalog was not merged")
+	}
+	if fresh.DisplayName != "Fresh Model" || fresh.ContextLength != 123456 || fresh.MaxCompletionTokens != 7890 {
+		t.Fatalf("fresh-model metadata not applied: %+v", fresh)
+	}
+	if fresh.Type != string(wireProtocolResponses) {
+		t.Fatalf("fresh-model protocol = %q, want %q", fresh.Type, wireProtocolResponses)
+	}
+}
+
+func TestStartCatalogRefreshAsyncIsNonBlockingAndSingleFlight(t *testing.T) {
+	isolateCatalogForTest(t)
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		<-release
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = io.WriteString(w, `{"data":[{"id":"async-model"}]}`)
+		case "/api.json":
+			_, _ = io.WriteString(w, `{"opencode-go":{"models":{}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	defer releaseAll()
+
+	prevCfg := currentConfig()
+	activeConfig.Store(pluginConfig{
+		Enabled:          true,
+		Priority:         10,
+		SessionID:        defaultSessionHeader,
+		UserAgent:        "test-agent",
+		ConsoleURL:       defaultConsoleURL,
+		InferenceBaseURL: srv.URL,
+		Plan:             "go",
+	})
+	t.Cleanup(func() { activeConfig.Store(prevCfg) })
+	modelsCatalogURL = srv.URL + "/api.json"
+
+	returned := make(chan struct{})
+	go func() {
+		startCatalogRefreshAsync()
+		startCatalogRefreshAsync()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("startCatalogRefreshAsync blocked on network I/O")
+	}
+
+	catalogMu.RLock()
+	inFlight := catalogRefreshInFlight
+	catalogMu.RUnlock()
+	if !inFlight {
+		t.Fatal("catalog refresh should be marked in flight while the request is blocked")
+	}
+
+	releaseAll()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		catalogMu.RLock()
+		busy := catalogRefreshInFlight
+		fetched := !lastCatalogFetch.IsZero()
+		catalogMu.RUnlock()
+		if !busy && fetched {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("async catalog refresh did not complete")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("catalog refresh requests = %d, want 2 (single-flight, both URLs)", got)
+	}
+	found := false
+	for _, model := range currentCatalogModelInfos() {
+		if model.ID == "async-model" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("async refresh did not publish async-model")
 	}
 }
