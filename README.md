@@ -7,7 +7,7 @@ This ABI v1 plugin adds **OpenCode Go / Go Plus** (`opencode-go`) support to CLI
   - **OpenAI Responses** (`/inference/go/openai/v1/responses`): `gpt-6-luna`, `gpt-5.6-luna`, `grok-4.7`, `grok-4.6`, `muse-spark-1.3-contributor`, `muse-spark-1.2-contributor`
   - **Anthropic Messages** (`/inference/go/anthropic/v1/messages`): `claude-haiku-5-5`, `minimax-m3`, `minimax-m2.7`, `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-plus`, `qwen3.7-max`, `qwen3.6-plus`
   - **Google Gemini** (`/inference/go/google/v1beta/models/<model>:generateContent`): `gemini-4-argon`, `gemini-4-argon-contributor`
-- **Quota & Per-Model Allowance Telemetry**: Extracts `usage.opencode` (`billing_source`, `list_cost`, `allowance`, token breakdown) from every response, exposes one quota group per model enabled for the credential (honoring `excluded_models` / `oauth-excluded-models`) via `QuotaProvider`. Each model is tracked against its own published monthly cap for the plan, with 5-hour (20%), weekly (50%) and monthly (100%) rolling buckets. Free models show as unlimited; models without a published cap are omitted.
+- **Live Quota via `/v1/usage`**: Fetches the credential's authoritative shared allowance directly from `GET /inference/go/v1/usage` (`rolling` 5h, `weekly`, and `monthly` percentages and `resetsAt` timestamps) via `QuotaProvider`. Subscription tier metadata (`go`, `go-plus`, `go-teams`) is populated passively from observed `usage.opencode.billing_source` values or explicit credential/config overrides.
 
 ## Build
 
@@ -38,5 +38,5 @@ plugins:
       enabled: true
       priority: 10
       session_id: "cpa-main"
-      plan: "auto" # "auto", "go", or "go-plus"
+      plan: "auto" # "auto", "go", "go-plus", or "go-teams"
 ```

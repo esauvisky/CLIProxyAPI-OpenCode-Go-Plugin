@@ -467,8 +467,6 @@ func completeOAuthCredential(hostCallbackID, consoleURL string, tokenResp device
 		selectedOrg = orgs[0]
 	}
 
-	detectedPlan := probeAccountPlanTier(hostCallbackID, tokenResp.AccessToken, selectedOrg.ID)
-
 	expiresIn := tokenResp.ExpiresIn
 	if expiresIn <= 0 {
 		expiresIn = 2592000
@@ -483,7 +481,6 @@ func completeOAuthCredential(hostCallbackID, consoleURL string, tokenResp device
 		Email:        user.Email,
 		OrgID:        selectedOrg.ID,
 		OrgName:      selectedOrg.Name,
-		Plan:         detectedPlan,
 	}, nil
 }
 

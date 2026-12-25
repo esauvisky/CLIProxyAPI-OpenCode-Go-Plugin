@@ -158,11 +158,15 @@ func TestUserAgentEnforcedAgainstClientOverride(t *testing.T) {
 func TestExecuteRoutesAcrossAllFourProtocolsAndTracksAllowance(t *testing.T) {
 	prevHook := hostCallHook
 	t.Cleanup(func() { hostCallHook = prevHook })
-	_, _ = handleQuotaReset(nil)
+	planMu.Lock()
+	planByAuthID = make(map[string]string)
+	planMu.Unlock()
 
 	var seenURL string
 	var seenSession string
 	var seenOrg string
+	var seenUsageUA string
+	var seenUsageAuth string
 	hostCallHook = func(method string, payload any) (json.RawMessage, error) {
 		raw, _ := json.Marshal(payload)
 		seenURL = gjson.GetBytes(raw, "url").String()
@@ -198,6 +202,14 @@ func TestExecuteRoutesAcrossAllFourProtocolsAndTracksAllowance(t *testing.T) {
 				StatusCode: http.StatusOK,
 				Headers:    http.Header{"Content-Type": []string{"application/json"}},
 				Body:       []byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15,"opencode":{"billing_source":"go-plus","list_cost":0.004,"allowance":0.008,"tokens":{"input":10,"output":5}}}}`),
+			})
+		case strings.HasSuffix(seenURL, "/v1/usage"):
+			seenUsageUA = gjson.GetBytes(raw, "headers.User-Agent.0").String()
+			seenUsageAuth = gjson.GetBytes(raw, "headers.Authorization.0").String()
+			return marshalJSONNoEscape(pluginapi.HTTPResponse{
+				StatusCode: http.StatusOK,
+				Headers:    http.Header{"Content-Type": []string{"application/json"}},
+				Body:       []byte(`{"usage":{"rolling":{"status":"ok","percent":30,"resetsAt":"2026-12-25T15:00:00.000Z"},"weekly":{"status":"rate-limited","percent":100,"resetsAt":"2026-12-28T00:00:00.000Z"},"monthly":{"status":"ok","percent":55,"resetsAt":"2027-01-01T00:00:00.000Z"}}}`),
 			})
 		default:
 			t.Fatalf("unexpected upstream URL: %s", seenURL)
@@ -250,30 +262,128 @@ func TestExecuteRoutesAcrossAllFourProtocolsAndTracksAllowance(t *testing.T) {
 		}
 	}
 
-	if _, errModels := handleModelForAuth([]byte(`{"AuthID":"opencode-go.json","AuthProvider":"opencode-go","Attributes":{"excluded_models":"gpt-*"}}`)); errModels != nil {
-		t.Fatalf("handleModelForAuth: %v", errModels)
-	}
-	quotaRaw, errQuota := handleQuotaFetch([]byte(`{"auth_id":"opencode-go.json"}`))
+	quotaReq, _ := json.Marshal(rpcQuotaFetchRequest{
+		QuotaFetchRequest: pluginapi.QuotaFetchRequest{
+			AuthID:      "opencode-go.json",
+			StorageJSON: []byte(`{"type":"opencode-go","access_token":"st_tok","org_id":"org_abc"}`),
+		},
+	})
+	quotaRaw, errQuota := handleQuotaFetch(quotaReq)
 	if errQuota != nil {
 		t.Fatalf("handleQuotaFetch: %v", errQuota)
+	}
+	if seenUsageAuth != "Bearer st_tok" || seenUsageUA != defaultUserAgent || seenOrg != "org_abc" {
+		t.Fatalf("usage headers auth=%q ua=%q org=%q", seenUsageAuth, seenUsageUA, seenOrg)
 	}
 	if gjson.GetBytes(quotaRaw, "result.subscription.tierId").String() != "go-plus" {
 		t.Fatalf("unexpected quota subscription: %s", string(quotaRaw))
 	}
 	groups := gjson.GetBytes(quotaRaw, "result.groups")
-	// GLM-5.3 on Go Plus: $120/mo cap, so the 5h window is $24 and the weekly window $60.
-	glm := groups.Get(`#(displayName=="GLM-5.3")`)
-	if glm.Get("buckets.0.description").String() != "$0.0040 / $24.00 allowance used (100.0% remaining)" ||
-		glm.Get("buckets.1.description").String() != "$0.0040 / $60.00 allowance used (100.0% remaining)" {
-		t.Fatalf("unexpected GLM-5.3 group: %s", glm.Raw)
+	if len(groups.Array()) != 1 {
+		t.Fatalf("expected 1 shared quota group, got %d: %s", len(groups.Array()), groups.Raw)
 	}
-	if groups.Get(`#(displayName=="Beam Free").buckets.0.remainingFraction`).Float() != 1 {
-		t.Fatalf("Beam Free not reported unlimited: %s", groups.Raw)
+	group := groups.Get("0")
+	if group.Get("displayName").String() != "OpenCode Go Allowance" {
+		t.Fatalf("unexpected group displayName: %s", group.Raw)
 	}
-	if groups.Get(`#(displayName=="GPT-6 Luna")`).Exists() {
-		t.Fatalf("excluded model GPT-6 Luna has a quota group: %s", groups.Raw)
+	if group.Get("buckets.0.window").String() != "5h" ||
+		group.Get("buckets.0.remainingFraction").Float() != 0.7 ||
+		group.Get("buckets.0.resetTime").String() != "2026-12-25T15:00:00.000Z" ||
+		group.Get("buckets.0.description").String() != "30% used (70% remaining)" {
+		t.Fatalf("unexpected 5h bucket: %s", group.Get("buckets.0").Raw)
 	}
-	if groups.Get(`#(displayName=="GLM-5.1")`).Exists() {
-		t.Fatalf("model without a published cap has a quota group: %s", groups.Raw)
+	if group.Get("buckets.1.window").String() != "weekly" ||
+		group.Get("buckets.1.remainingFraction").Float() != 0 ||
+		group.Get("buckets.1.resetTime").String() != "2026-12-28T00:00:00.000Z" ||
+		group.Get("buckets.1.description").String() != "100% used (rate-limited)" {
+		t.Fatalf("unexpected weekly bucket: %s", group.Get("buckets.1").Raw)
+	}
+	if group.Get("buckets.2.window").String() != "monthly" ||
+		group.Get("buckets.2.remainingFraction").Float() != 0.45 ||
+		group.Get("buckets.2.resetTime").String() != "2027-01-01T00:00:00.000Z" ||
+		group.Get("buckets.2.description").String() != "55% used (45% remaining)" {
+		t.Fatalf("unexpected monthly bucket: %s", group.Get("buckets.2").Raw)
+	}
+}
+
+func TestQuotaFetchPlanOmittedWhenUnknownAndErrorsFailLoudly(t *testing.T) {
+	prevHook := hostCallHook
+	t.Cleanup(func() { hostCallHook = prevHook })
+	planMu.Lock()
+	planByAuthID = make(map[string]string)
+	planMu.Unlock()
+
+	// Describe reports SupportsReset=false and reset returns an error.
+	descRaw, errDesc := handleQuotaDescribe(nil)
+	if errDesc != nil {
+		t.Fatalf("handleQuotaDescribe: %v", errDesc)
+	}
+	if gjson.GetBytes(descRaw, "result.supports_reset").Bool() {
+		t.Fatalf("expected supports_reset=false, got %s", string(descRaw))
+	}
+	if _, errReset := handleQuotaReset(nil); errReset == nil {
+		t.Fatalf("expected handleQuotaReset to return error")
+	}
+
+	// Missing credentials fail loudly.
+	if _, errMissing := handleQuotaFetch([]byte(`{"auth_id":"empty.json"}`)); errMissing == nil {
+		t.Fatalf("expected missing token to fail")
+	}
+
+	// Unknown plan omits subscription; explicit go-teams override sets subscription.
+	hostCallHook = func(method string, payload any) (json.RawMessage, error) {
+		return marshalJSONNoEscape(pluginapi.HTTPResponse{
+			StatusCode: http.StatusOK,
+			Body:       []byte(`{"usage":{"rolling":{"status":"ok","percent":0,"resetsAt":"2026-12-25T15:00:00.000Z"},"weekly":{"status":"ok","percent":12,"resetsAt":"2026-12-28T00:00:00.000Z"},"monthly":{"status":"ok","percent":25,"resetsAt":"2027-01-01T00:00:00.000Z"}}}`),
+		})
+	}
+	unknownReq, _ := json.Marshal(rpcQuotaFetchRequest{
+		QuotaFetchRequest: pluginapi.QuotaFetchRequest{
+			AuthID:     "unknown-plan.json",
+			Attributes: map[string]string{"api_key": "oc_sk_test"},
+		},
+	})
+	unknownRaw, errUnknown := handleQuotaFetch(unknownReq)
+	if errUnknown != nil {
+		t.Fatalf("handleQuotaFetch unknown plan: %v", errUnknown)
+	}
+	if gjson.GetBytes(unknownRaw, "result.subscription").Exists() {
+		t.Fatalf("expected subscription omitted when plan unknown, got %s", string(unknownRaw))
+	}
+
+	teamsReq, _ := json.Marshal(rpcQuotaFetchRequest{
+		QuotaFetchRequest: pluginapi.QuotaFetchRequest{
+			AuthID:     "teams.json",
+			Attributes: map[string]string{"api_key": "oc_sk_test", "plan": "go-teams"},
+		},
+	})
+	teamsRaw, errTeams := handleQuotaFetch(teamsReq)
+	if errTeams != nil {
+		t.Fatalf("handleQuotaFetch go-teams: %v", errTeams)
+	}
+	if gjson.GetBytes(teamsRaw, "result.subscription.tierId").String() != "go-teams" {
+		t.Fatalf("expected go-teams subscription, got %s", string(teamsRaw))
+	}
+
+	// Upstream 403 error fails loudly with upstream message.
+	hostCallHook = func(method string, payload any) (json.RawMessage, error) {
+		return marshalJSONNoEscape(pluginapi.HTTPResponse{
+			StatusCode: http.StatusForbidden,
+			Body:       []byte(`{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}`),
+		})
+	}
+	if _, err403 := handleQuotaFetch(unknownReq); err403 == nil || !strings.Contains(err403.Error(), "OpenCode Go subscription required.") {
+		t.Fatalf("expected 403 error with upstream message, got %v", err403)
+	}
+
+	// Malformed/incomplete usage JSON fails loudly.
+	hostCallHook = func(method string, payload any) (json.RawMessage, error) {
+		return marshalJSONNoEscape(pluginapi.HTTPResponse{
+			StatusCode: http.StatusOK,
+			Body:       []byte(`{"usage":{"rolling":{"status":"ok","percent":0}}}`),
+		})
+	}
+	if _, errIncomplete := handleQuotaFetch(unknownReq); errIncomplete == nil {
+		t.Fatalf("expected incomplete /v1/usage payload to fail")
 	}
 }

@@ -464,7 +464,7 @@ func executeNonStream(ctx context.Context, req rpcExecutorRequest) (pluginapi.Ex
 		}
 	}
 
-	recordOpenCodeUsagePayload(req.AuthID, prepared.baseModel, prepared.spec.Protocol, httpResp.Body)
+	recordOpenCodeBillingSource(req.AuthID, prepared.spec.Protocol, httpResp.Body)
 
 	outPayload := bytes.Clone(httpResp.Body)
 	if prepared.wireFormat != prepared.clientFormat {
@@ -527,7 +527,7 @@ func forwardUpstreamStream(_ string, authID string, prepared preparedUpstreamCal
 	needsTranslation := prepared.wireFormat != prepared.clientFormat
 	var param any
 	var pending []byte
-	var streamUsageObserved openCodeUsageSample
+	var streamBillingSource string
 
 	emitChunk := func(chunk []byte) bool {
 		if len(chunk) == 0 {
@@ -542,7 +542,7 @@ func forwardUpstreamStream(_ string, authID string, prepared preparedUpstreamCal
 
 	processLine := func(line []byte) bool {
 		trimmed := bytes.TrimRight(line, "\r\n")
-		observeOpenCodeStreamLineUsage(prepared.spec.Protocol, trimmed, &streamUsageObserved)
+		observeOpenCodeStreamBillingSource(trimmed, &streamBillingSource)
 		if !needsTranslation {
 			return emitChunk(line)
 		}
@@ -644,7 +644,7 @@ func forwardUpstreamStream(_ string, authID string, prepared preparedUpstreamCal
 		}
 	}
 
-	commitOpenCodeStreamUsage(authID, prepared.baseModel, streamUsageObserved)
+	recordAuthPlanTier(authID, streamBillingSource)
 
 	_, _ = callHost(pluginabi.MethodHostStreamClose, rpcStreamCloseRequest{
 		StreamID: pluginStreamID,
