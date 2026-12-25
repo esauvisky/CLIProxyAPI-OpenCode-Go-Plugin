@@ -289,19 +289,19 @@ func TestExecuteRoutesAcrossAllFourProtocolsAndTracksAllowance(t *testing.T) {
 	if group.Get("buckets.0.window").String() != "5h" ||
 		group.Get("buckets.0.remainingFraction").Float() != 0.7 ||
 		group.Get("buckets.0.resetTime").String() != "2026-12-25T15:00:00.000Z" ||
-		group.Get("buckets.0.description").String() != "30% used (70% remaining)" {
+		group.Get("buckets.0.description").String() != "5h" {
 		t.Fatalf("unexpected 5h bucket: %s", group.Get("buckets.0").Raw)
 	}
 	if group.Get("buckets.1.window").String() != "weekly" ||
 		group.Get("buckets.1.remainingFraction").Float() != 0 ||
 		group.Get("buckets.1.resetTime").String() != "2026-12-28T00:00:00.000Z" ||
-		group.Get("buckets.1.description").String() != "100% used (rate-limited)" {
+		group.Get("buckets.1.description").String() != "Weekly" {
 		t.Fatalf("unexpected weekly bucket: %s", group.Get("buckets.1").Raw)
 	}
 	if group.Get("buckets.2.window").String() != "monthly" ||
 		group.Get("buckets.2.remainingFraction").Float() != 0.45 ||
 		group.Get("buckets.2.resetTime").String() != "2027-01-01T00:00:00.000Z" ||
-		group.Get("buckets.2.description").String() != "55% used (45% remaining)" {
+		group.Get("buckets.2.description").String() != "Monthly" {
 		t.Fatalf("unexpected monthly bucket: %s", group.Get("buckets.2").Raw)
 	}
 }

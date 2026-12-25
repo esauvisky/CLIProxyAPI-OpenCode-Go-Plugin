@@ -166,12 +166,13 @@ func parseOpenCodeUsageBuckets(body []byte) ([]pluginapi.QuotaBucket, error) {
 	}
 
 	windows := [3]struct {
-		name string
-		src  *openCodeUsageWindow
+		name  string
+		label string
+		src   *openCodeUsageWindow
 	}{
-		{"5h", parsed.Usage.Rolling},
-		{"weekly", parsed.Usage.Weekly},
-		{"monthly", parsed.Usage.Monthly},
+		{"5h", "5h", parsed.Usage.Rolling},
+		{"weekly", "Weekly", parsed.Usage.Weekly},
+		{"monthly", "Monthly", parsed.Usage.Monthly},
 	}
 
 	buckets := make([]pluginapi.QuotaBucket, 0, len(windows))
@@ -181,27 +182,16 @@ func parseOpenCodeUsageBuckets(body []byte) ([]pluginapi.QuotaBucket, error) {
 		}
 		usedPct := *w.src.Percent
 		rem := math.Min(math.Max(1.0-usedPct/100.0, 0), 1)
-		status := strings.TrimSpace(w.src.Status)
-		if strings.EqualFold(status, "rate-limited") {
+		if strings.EqualFold(strings.TrimSpace(w.src.Status), "rate-limited") {
 			rem = 0
 		}
 		rem = math.Round(rem*10000) / 10000
-
-		var desc string
-		switch {
-		case strings.EqualFold(status, "rate-limited"):
-			desc = fmt.Sprintf("%g%% used (rate-limited)", usedPct)
-		case status == "" || strings.EqualFold(status, "ok"):
-			desc = fmt.Sprintf("%g%% used (%g%% remaining)", usedPct, math.Round(rem*1000)/10)
-		default:
-			desc = fmt.Sprintf("%g%% used (%s)", usedPct, status)
-		}
 
 		buckets = append(buckets, pluginapi.QuotaBucket{
 			Window:            w.name,
 			RemainingFraction: rem,
 			ResetTime:         strings.TrimSpace(w.src.ResetsAt),
-			Description:       desc,
+			Description:       w.label,
 		})
 	}
 	return buckets, nil

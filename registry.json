@@ -6,7 +6,7 @@
       "name": "OpenCode Go oAuth Provider",
       "description": "Adds OpenCode Go / Go Plus / Go Teams OAuth device login, multi-protocol model catalog across Chat Completions, Responses, Anthropic Messages, and Gemini, and live quota via /v1/usage.",
       "author": "esauvisky",
-      "version": "0.1.15",
+      "version": "0.1.16",
       "repository": "https://github.com/esauvisky/CLIProxyAPI-OpenCode-Go-Plugin",
       "homepage": "https://github.com/esauvisky/CLIProxyAPI-OpenCode-Go-Plugin",
       "logo": "https://raw.githubusercontent.com/esauvisky/CLIProxyAPI-OpenCode-Go-Plugin/main/assets/logo.png",
