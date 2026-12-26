@@ -206,13 +206,18 @@ func buildAuthDataFromCredential(cred storedCredential, fileName, path string) p
 		// unknown expiry: refresh right away, the refresh response sets a real one
 		nextRefresh = time.Now().UTC().Add(10 * time.Second)
 	}
-	storageBytes, _ := marshalJSONNoEscape(storageMap)
-
 	token := firstNonEmpty(cred.AccessToken, cred.APIKey)
 	attrs := map[string]string{
 		"api_key":           token,
 		"header:User-Agent": currentConfig().UserAgent,
 	}
+	if cred.AccessToken != "" {
+		// The executor uses api_key for both token types. Tell the host how this credential was obtained.
+		attrs["auth_kind"] = "oauth"
+		storageMap["auth_kind"] = "oauth"
+	}
+	storageBytes, _ := marshalJSONNoEscape(storageMap)
+
 	if cred.OrgID != "" {
 		attrs["org_id"] = cred.OrgID
 		attrs["header:x-opencode-org-id"] = cred.OrgID
