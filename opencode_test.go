@@ -387,3 +387,65 @@ func TestQuotaFetchPlanOmittedWhenUnknownAndErrorsFailLoudly(t *testing.T) {
 		t.Fatalf("expected incomplete /v1/usage payload to fail")
 	}
 }
+
+func TestParseAndRefreshPreserveHostManagedCredentialFields(t *testing.T) {
+	stored := map[string]any{
+		"type":          "opencode-go",
+		"access_token":  "st_old",
+		"refresh_token": "rt_old",
+		"api_key":       "oc_sk_test",
+		"expires_at_ms": float64(4102444800000),
+		"email":         "user@example.com",
+		"org_id":        "org_123",
+		"prefix":        "opencode-go",
+		"proxy_url":     "http://proxy.invalid:8080",
+		"disabled":      true,
+		"custom_note":   "keep me",
+	}
+	raw, _ := json.Marshal(stored)
+	cred, ok := parseStoredCredential(raw)
+	if !ok {
+		t.Fatal("credential did not parse")
+	}
+	authData := buildAuthDataFromCredential(cred, "opencode-go-user.json", "")
+	if authData.Prefix != "opencode-go" {
+		t.Fatalf("prefix lost: %q", authData.Prefix)
+	}
+	if authData.ProxyURL != "http://proxy.invalid:8080" {
+		t.Fatalf("proxy_url lost: %q", authData.ProxyURL)
+	}
+	if !authData.Disabled {
+		t.Fatal("disabled flag lost")
+	}
+	var saved map[string]any
+	if err := json.Unmarshal(authData.StorageJSON, &saved); err != nil {
+		t.Fatalf("storage json: %v", err)
+	}
+	for key, want := range map[string]any{
+		"prefix":      "opencode-go",
+		"proxy_url":   "http://proxy.invalid:8080",
+		"disabled":    true,
+		"custom_note": "keep me",
+	} {
+		if saved[key] != want {
+			t.Fatalf("storage field %q = %v, want %v", key, saved[key], want)
+		}
+	}
+
+	// A token refresh overlays new tokens without dropping the same fields.
+	cred.AccessToken = "st_new"
+	refreshed := buildAuthDataFromCredential(cred, "opencode-go-user.json", "")
+	var refreshedStorage map[string]any
+	if err := json.Unmarshal(refreshed.StorageJSON, &refreshedStorage); err != nil {
+		t.Fatalf("refreshed storage json: %v", err)
+	}
+	if refreshedStorage["access_token"] != "st_new" {
+		t.Fatalf("refresh did not update the token: %v", refreshedStorage["access_token"])
+	}
+	if refreshedStorage["prefix"] != "opencode-go" || refreshedStorage["custom_note"] != "keep me" {
+		t.Fatalf("refresh dropped host fields: %v", refreshedStorage)
+	}
+	if refreshed.Prefix != "opencode-go" || !refreshed.Disabled {
+		t.Fatalf("refresh lost prefix/disabled: %+v", refreshed)
+	}
+}
