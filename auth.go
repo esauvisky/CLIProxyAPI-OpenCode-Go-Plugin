@@ -77,6 +77,9 @@ type storedCredential struct {
 	OrgName      string `json:"org_name,omitempty"`
 	Plan         string `json:"plan,omitempty"`
 	Note         string `json:"note,omitempty"`
+	// Raw keeps the original storage document so host-managed fields
+	// (prefix, proxy_url, disabled, ...) survive parse and refresh saves.
+	Raw map[string]any `json:"-"`
 }
 
 func handleAuthParse(raw []byte) ([]byte, error) {
@@ -149,6 +152,7 @@ func parseStoredCredential(rawJSON []byte) (storedCredential, bool) {
 	if cred.AccessToken == "" && cred.APIKey == "" {
 		return storedCredential{}, false
 	}
+	cred.Raw = raw
 	return cred, true
 }
 
@@ -173,18 +177,23 @@ func buildAuthDataFromCredential(cred storedCredential, fileName, path string) p
 		id = "opencode-go.json"
 	}
 
-	storageMap := map[string]any{
-		"type":          providerID,
-		"access_token":  cred.AccessToken,
-		"refresh_token": cred.RefreshToken,
-		"api_key":       cred.APIKey,
-		"expires_at_ms": cred.ExpiresAtMs,
-		"console_url":   cred.ConsoleURL,
-		"account_id":    cred.AccountID,
-		"email":         cred.Email,
-		"org_id":        cred.OrgID,
-		"org_name":      cred.OrgName,
+	// Start from the stored document so fields owned by the host or the
+	// operator (prefix, proxy_url, disabled, custom notes) are not dropped
+	// when the plugin re-saves the credential on parse or token refresh.
+	storageMap := make(map[string]any, len(cred.Raw)+12)
+	for key, value := range cred.Raw {
+		storageMap[key] = value
 	}
+	storageMap["type"] = providerID
+	storageMap["access_token"] = cred.AccessToken
+	storageMap["refresh_token"] = cred.RefreshToken
+	storageMap["api_key"] = cred.APIKey
+	storageMap["expires_at_ms"] = cred.ExpiresAtMs
+	storageMap["console_url"] = cred.ConsoleURL
+	storageMap["account_id"] = cred.AccountID
+	storageMap["email"] = cred.Email
+	storageMap["org_id"] = cred.OrgID
+	storageMap["org_name"] = cred.OrgName
 	if cred.Plan != "" {
 		storageMap["plan"] = cred.Plan
 	}
@@ -242,6 +251,7 @@ func buildAuthDataFromCredential(cred storedCredential, fileName, path string) p
 		meta["expired"] = time.UnixMilli(cred.ExpiresAtMs).UTC().Format(time.RFC3339)
 	}
 
+	disabled, _ := cred.Raw["disabled"].(bool)
 	return pluginapi.AuthData{
 		Provider:         providerID,
 		ID:               id,
@@ -250,6 +260,9 @@ func buildAuthDataFromCredential(cred storedCredential, fileName, path string) p
 		StorageJSON:      storageBytes,
 		Metadata:         meta,
 		Attributes:       attrs,
+		Prefix:           stringFromMap(cred.Raw, "prefix"),
+		ProxyURL:         stringFromMap(cred.Raw, "proxy_url"),
+		Disabled:         disabled,
 		NextRefreshAfter: nextRefresh,
 	}
 }
